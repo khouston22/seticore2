@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,8 +70,9 @@ class Dedopplerer {
   Dedopplerer& operator=(Dedopplerer&) = delete;
 
  private:
-  float* buffer1;
-  float* buffer2;
+  void ensureTaylorBuffers();
+  float* buffer1 = nullptr;
+  float* buffer2 = nullptr;
 
   int rounded_num_timesteps;
   float* gpu_column_sums;
@@ -89,7 +91,7 @@ class Dedopplerer {
   double drift_rate_resolution;
 
   DedopplerConfig config_;
-  BoxcarWorkspace boxcar_;
+  std::unique_ptr<BoxcarWorkspace> boxcar_;
   SubbandNormalizer subband_;
   StampAnalyzer stamp_;
 };

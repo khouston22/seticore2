@@ -30,17 +30,11 @@ Dedopplerer::Dedopplerer(int num_timesteps, int num_channels, double foff, doubl
       rounded_num_timesteps(roundUpToPowerOfTwo(num_timesteps)),
       drift_timesteps(roundUpToPowerOfTwo(num_timesteps) - 1),
       config_(),
-      boxcar_(num_channels, config_.boxcar),
       subband_(num_channels),
       stamp_(DedopplerConfig::kStampNFreqMax, roundUpToPowerOfTwo(num_timesteps)) {
   assert(num_timesteps > 1);
 
   drift_rate_resolution = 1e6 * foff / (drift_timesteps * tsamp);
-
-  cudaMalloc(&buffer1, num_channels * rounded_num_timesteps * sizeof(float));
-  checkCuda("Dedopplerer buffer1 malloc");
-  cudaMalloc(&buffer2, num_channels * rounded_num_timesteps * sizeof(float));
-  checkCuda("Dedopplerer buffer2 malloc");
 
   cudaMalloc(&gpu_column_sums, num_channels * sizeof(float));
   cudaMallocHost(&cpu_column_sums, num_channels * sizeof(float));
@@ -63,9 +57,20 @@ Dedopplerer::Dedopplerer(int num_timesteps, int num_channels, double foff, doubl
   checkCuda("Dedopplerer top_path_Nbox malloc");
 }
 
+// Short fused searches never materialize the Taylor plane. Allocate scratch
+// only for the conventional tree, including independent incoherent reads.
+void Dedopplerer::ensureTaylorBuffers() {
+  if (buffer1) return;
+  size_t bytes = size_t(num_channels) * rounded_num_timesteps * sizeof(float);
+  cudaMalloc(&buffer1, bytes);
+  checkCuda("Dedopplerer buffer1 malloc");
+  cudaMalloc(&buffer2, bytes);
+  checkCuda("Dedopplerer buffer2 malloc");
+}
+
 Dedopplerer::~Dedopplerer() {
-  cudaFree(buffer1);
-  cudaFree(buffer2);
+  if (buffer1) cudaFree(buffer1);
+  if (buffer2) cudaFree(buffer2);
   cudaFree(gpu_column_sums);
   cudaFreeHost(cpu_column_sums);
   cudaFree(gpu_top_path_snrs);
@@ -183,6 +188,8 @@ void Dedopplerer::addIncoherentPower(const FilterbankBuffer& input, vector<Dedop
   assert(input.num_timesteps == rounded_num_timesteps);
   assert(input.num_channels == num_channels);
 
+  if (hits.empty()) return;
+  ensureTaylorBuffers();
   sort(hits.begin(), hits.end(), &driftStepsLessThan);
 
   int drift_shift = rounded_num_timesteps - 1;
@@ -460,9 +467,6 @@ void Dedopplerer::search(const FilterbankBuffer& input, const FilterbankMetadata
 
   for (int drift_block = min_drift_block; drift_block <= max_drift_block; ++drift_block) {
 
-    const float* taylor_sums = optimizedTaylorTree(input.d_sg_data, buffer1, buffer2,
-                                                   rounded_num_timesteps, num_channels, drift_block);
-
     vector<int> nbox_list =
         BoxcarWorkspace::buildNboxList(drift_block, max_nbox_bw, config_.boxcar.nbox_max());
     
@@ -473,6 +477,21 @@ void Dedopplerer::search(const FilterbankBuffer& input, const FilterbankMetadata
       BoxcarWorkspace::printNboxList(nbox_list, drift_block, config_.boxcar.nbox_max());
     }
 
+    // Multiple widths must keep the original offset-major tie order.
+    if (nbox_list.size() == 1 && nbox_max >= 1 && nbox_max <= 255) {
+      if (!fusesTaylor(rounded_num_timesteps, nbox_max)) ensureTaylorBuffers();
+      launchBoxcarPeaks(input.d_sg_data, buffer1, buffer2, num_timesteps,
+                        rounded_num_timesteps, num_channels, drift_block,
+                        nbox_max, pow(nbox_max, .40), gpu_mu_vector,
+                        gpu_std_vector, gpu_top_path_snrs, gpu_top_drift_blocks,
+                        gpu_top_path_offsets, gpu_top_path_Nbox);
+      continue;
+    }
+
+    ensureTaylorBuffers();
+    if (!boxcar_) boxcar_.reset(new BoxcarWorkspace(num_channels, config_.boxcar));
+    const float* taylor_sums = optimizedTaylorTree(input.d_sg_data, buffer1, buffer2,
+                                                   rounded_num_timesteps, num_channels, drift_block);
     for (int path_offset = 0; path_offset < rounded_num_timesteps; ++path_offset) {
       const float* gpu_nbox_path_sum_line;
 
@@ -486,11 +505,11 @@ void Dedopplerer::search(const FilterbankBuffer& input, const FilterbankMetadata
         } else {
           const float* gpu_dd_sums_line = &taylor_sums[path_offset * num_channels];
           if (!P2Sums_init) {
-            boxcar_.computeP2SumsGpu(gpu_dd_sums_line, log2_max_p2, n_zp);
+            boxcar_->computeP2SumsGpu(gpu_dd_sums_line, log2_max_p2, n_zp);
             P2Sums_init = true;
           }
-          boxcar_.computeSumGpu(nbox, log2_max_p2, n_zp);
-          gpu_nbox_path_sum_line = boxcar_.gpuNboxPathSum();
+          boxcar_->computeSumGpu(nbox, log2_max_p2, n_zp);
+          gpu_nbox_path_sum_line = boxcar_->gpuNboxPathSum();
         }
 
         launchFindTopPathSNRs(gpu_nbox_path_sum_line, num_timesteps, rounded_num_timesteps, num_channels,
