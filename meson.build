@@ -169,3 +169,9 @@ executable('boxcar_test',
            link_with: libseticore,
            cuda_args: cuda_args)
 
+
+peaks_test = executable('boxcar_peaks_test',
+                        ['boxcar_peaks_test.cpp'],
+                        dependencies: deps,
+                        link_with: libseticore)
+test('boxcar_peaks', peaks_test, timeout: 180)
